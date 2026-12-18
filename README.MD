@@ -1,39 +1,39 @@
 # Sonder
 
-## Description
+Sonder is an asynchronous TCP client and server library for Java. It handles message framing and socket I/O with Java NIO. Use the built-in RPC protocol to call a remote method or subscribe to a stream of updates, or register a custom protocol on each side.
 
-Sonder is a Java library providing TCP client-server asynchronous communication on high level abstraction. It's
-implemented over NIO encapsulating hard work of selectors and some byte-level packet protocol.
+## Installation
 
-## Requirements
+Use **Java 26 or later**. Add the dependency from [Maven Central](https://repo.maven.apache.org/maven2/com/github/tix320/sonder/4.0.0/) with either Gradle or Maven.
 
+**Gradle** (Groovy DSL)
+
+```groovy
+repositories {
+    mavenCentral()
+}
+
+dependencies {
+    implementation 'com.github.tix320:sonder:4.0.0'
+}
 ```
-Java 26 or higher.
-```
 
-## Maven Dependency
+**Maven**
 
 ```xml
-
 <dependency>
-	<groupId>com.github.tix320</groupId>
-	<artifactId>sonder</artifactId>
-	<version>4.0.0</version>
+    <groupId>com.github.tix320</groupId>
+    <artifactId>sonder</artifactId>
+    <version>4.0.0</version>
 </dependency>
 ```
 
-## Usage
+## Make a local RPC call
 
-Bellow a small example to demonstrate client-server communication. For the detailed information about the internal
-working and usage please see the [documentation](https://github.com/tix320/sonder/wiki).
-
-##### Example
+Save this as `src/main/java/example/SonderDemo.java`. Run `example.SonderDemo` with the dependency above. It starts both sides in one process, calls the server over the loopback interface and prints `6`. If port 8888 is in use, change it in `address`.
 
 ```java
-package com.github.tix320.sonder.readme;
-
-import java.io.IOException;
-import java.net.InetSocketAddress;
+package example;
 
 import com.github.tix320.kiwi.observable.MonoObservable;
 import com.github.tix320.sonder.api.client.SonderClient;
@@ -43,91 +43,73 @@ import com.github.tix320.sonder.api.common.rpc.Origin;
 import com.github.tix320.sonder.api.server.SonderServer;
 import com.github.tix320.sonder.api.server.rpc.ServerRPCProtocol;
 
-@Endpoint("someService")
-class ServerEndpoint {
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.time.Duration;
 
-	@Endpoint("someMethod")
-	public Integer getLengthOfString(String s) {
-		return s.length();
-	}
+public class SonderDemo {
+    @Endpoint("text")
+    public static class TextService {
+        @Endpoint("length")
+        public Integer length(String text) {
+            return text.length();
+        }
+    }
+
+    @Origin("text")
+    public interface TextClient {
+        @Origin("length")
+        MonoObservable<Integer> length(String text);
+    }
+
+    public static void main(String[] args) throws IOException {
+        var address = new InetSocketAddress("127.0.0.1", 8888);
+        var serverRpc = ServerRPCProtocol.builder()
+                .registerEndpointClasses(TextService.class)
+                .build();
+        var clientRpc = ClientRPCProtocol.builder()
+                .registerOriginInterfaces(TextClient.class)
+                .build();
+
+        var server = SonderServer.forAddress(address).registerProtocol(serverRpc).build();
+        var client = SonderClient.forAddress(address).registerProtocol(clientRpc).build();
+
+        try {
+            server.start();
+            client.start();
+            TextClient text = clientRpc.getOrigin(TextClient.class);
+            System.out.println(text.length("Sonder").get(Duration.ofSeconds(5)));
+        } finally {
+            client.stop();
+            server.stop();
+        }
+    }
 }
+```
 
-class ServerTest {
+The `@Origin` names on the client match the `@Endpoint` names on the server. The server returns an `Integer`. The client receives a Kiwi `MonoObservable<Integer>` for the asynchronous reply. Here `get(Duration)` waits up to five seconds for the result. In an event-driven application, use `subscribe(...)` and keep the connection open until the response arrives.
 
-	public static void main(String[] args) throws IOException {
-		// Creating protocol for communication
-		ServerRPCProtocol rpcProtocol = ServerRPCProtocol.builder()
-				.registerEndpointClasses(ServerEndpoint.class)
-				.build();
+## Connections and protocols
 
-		// Creating the server itself and registering the protocol
-		SonderServer sonderServer = SonderServer.forAddress(new InetSocketAddress(8888))
-				.registerProtocol(rpcProtocol)
-				.build();
+- Subscribe to `server.events().newConnections()` and `server.events().deadConnections()` to track clients.
+- Observe `client.events().connectionState()` for `IDLE`, `CONNECTED` and `CLOSED`. To opt into reconnection, configure `autoReconnect(interval)` on the client builder.
+- For a custom protocol, implement [ClientSideProtocol](src/main/java/com/github/tix320/sonder/api/client/ClientSideProtocol.java) and [ServerSideProtocol](src/main/java/com/github/tix320/sonder/api/server/ServerSideProtocol.java). Register both under the same protocol name with `registerProtocol(...)`. Each handler must read or close the incoming content channel so the connection can process the next transfer.
 
-		sonderServer.events()
-				.newConnections()
-				.subscribe(client -> System.out.printf("Client %s connected", client.getId()));
+## Java modules
 
-		sonderServer.events()
-				.deadConnections()
-				.subscribe(client -> System.out.printf("Client %s disconnected", client.getId()));
+If your application uses JPMS, put this in `src/main/java/module-info.java` for the example. The `opens` directive lets Sonder access the RPC endpoint through reflection. Replace `example` with your endpoint package in your own application.
 
-		// start the server
-		sonderServer.start();
-	}
-}
-
-@Origin("someService")
-interface ClientOrigin {
-
-	@Origin("someMethod")
-	MonoObservable<Integer> getLengthOfString(String s);
-}
-
-class ClientTest {
-	public static void main(String[] args) throws IOException {
-		// Creating protocol for communication
-		ClientRPCProtocol rpcProtocol = ClientRPCProtocol.builder()
-				.registerOriginInterfaces(ClientOrigin.class)
-				.build();
-
-		// Creating the client itself and registering the protocol
-		SonderClient sonderClient = SonderClient.forAddress(new InetSocketAddress("localhost", 8888))
-				.registerProtocol(rpcProtocol)
-				.build();
-
-		sonderClient.events().connectionState().subscribe(state -> {
-			switch (state) {
-				case IDLE:
-					System.out.println("Initial state or disconnected");
-				case CONNECTED:
-					System.out.println("Connected to server");
-					break;
-				case CLOSED:
-					System.out.println("Connection closed by user");
-					break;
-			}
-		});
-
-		// connect to server
-		sonderClient.start();
-
-		// Get RPC interface for some request
-		ClientOrigin clientOrigin = rpcProtocol.getOrigin(ClientOrigin.class);
-
-		// Call RPC method and subscribe to response
-		clientOrigin.getLengthOfString("my_first_rpc_call").subscribe(length -> {
-			System.out.println(length);
-			assert length == 17;
-		});
-	}
+```java
+module demo.sonder {
+    requires com.github.tix.sonder;
+    opens example to com.github.tix.sonder;
 }
 ```
 
 ## Credits
 
-- Tigran Sargsyan - **[tix320](https://github.com/tix320).**
+Tigran Sargsyan ([tix320](https://github.com/tix320))
 
 ## License
-This project is licensed under the Apache License - see the [LICENSE](https://github.com/tix320/sonder/blob/master/LICENSE) file for details.
+
+Sonder is released under the [Apache License, Version 2.0](LICENSE).
